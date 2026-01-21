@@ -11,6 +11,8 @@ import {
   enableProductionMode,
   searchFTS,
   searchVec,
+  searchVecByEmbedding,
+  getEmbedding,
   extractSnippet,
   getContextForFile,
   getContextForPath,
@@ -173,6 +175,30 @@ function formatETA(seconds: number): string {
   return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
 }
 
+// Log metrics to stderr in a tree-like format
+function logMetric(label: string, durationMs: number, depth: number = 0, isLast: boolean = false): void {
+  const prefix = depth === 0 ? "" : (isLast ? "└─ " : "├─ ");
+  // Indent based on depth (excluding the tree markers)
+  const indent = depth > 0 ? " ".repeat(depth * 2) : "";
+  const durationStr = durationMs < 1000
+    ? `${Math.round(durationMs)}ms`
+    : `${(durationMs / 1000).toFixed(2)}s`;
+
+  process.stderr.write(`${c.dim}${indent}${prefix}${label} · (${durationStr})${c.reset}\n`);
+}
+
+// Helper class for tracking time metrics
+class TimeTracker {
+  private start: number;
+
+  constructor() {
+    this.start = performance.now();
+  }
+
+  get elapsed(): number {
+    return performance.now() - this.start;
+  }
+}
 
 // Check index health and print warnings/tips
 function checkIndexHealth(db: Database): void {
@@ -1752,6 +1778,7 @@ type OutputOptions = {
   collection?: string;  // Filter by collection name (pwd suffix match)
   lineNumbers?: boolean; // Add line numbers to output
   context?: string;      // Optional context for query expansion
+  verbose?: boolean;     // Enable verbose logging/timings
 };
 
 // Highlight query terms in text (skip short words < 3 chars)
@@ -1927,7 +1954,9 @@ function search(query: string, opts: OutputOptions): void {
   // Use large limit for --all, otherwise fetch more than needed and let outputResults filter
   const fetchLimit = opts.all ? 100000 : Math.max(50, opts.limit * 2);
   // searchFTS accepts collection name as number parameter for legacy reasons (will be fixed in store.ts)
+  const timer = new TimeTracker();
   const results = searchFTS(db, query, fetchLimit, collectionName as any);
+  if (opts.verbose) logMetric("Search (FTS)", timer.elapsed, 0, true);
 
   // Add context to results
   const resultsWithContext = results.map(r => ({
@@ -1998,14 +2027,31 @@ async function vectorSearch(query: string, opts: OutputOptions, model: string = 
   // node-llama-cpp's embedding context hangs when multiple concurrent embed() calls
   // are made. This is a known limitation of the LlamaEmbeddingContext.
   // See: https://github.com/tobi/qmd/pull/23
+  let totalEmbedTime = 0;
+  let totalSearchTime = 0;
+
   for (const q of vectorQueries) {
-    const vecResults = await searchVec(db, q, model, perQueryLimit, collectionName as any);
+    const embedTimer = new TimeTracker();
+    const embedding = await getEmbedding(q, model, true);
+    totalEmbedTime += embedTimer.elapsed;
+
+    if (!embedding) continue;
+
+    const searchTimer = new TimeTracker();
+    const vecResults = searchVecByEmbedding(db, embedding, perQueryLimit, collectionName as any);
+    totalSearchTime += searchTimer.elapsed;
+
     for (const r of vecResults) {
       const existing = allResults.get(r.filepath);
       if (!existing || r.score > existing.score) {
         allResults.set(r.filepath, { file: r.filepath, displayPath: r.displayPath, title: r.title, body: r.body || "", score: r.score, hash: r.hash });
       }
     }
+  }
+
+  if (opts.verbose) {
+    logMetric("Embedding Generation", totalEmbedTime, 0, false);
+    logMetric("Vector Index Search", totalSearchTime, 0, true);
   }
 
   // Sort by max score and limit to requested count
@@ -2087,6 +2133,8 @@ async function querySearch(query: string, opts: OutputOptions, embedModel: strin
   // Check index health and warn about issues
   checkIndexHealth(db);
 
+  const expansionTimer = new TimeTracker();
+
   // Run initial BM25 search (will be reused for retrieval)
   const initialFts = searchFTS(db, query, 20, collectionName as any);
   let hasVectors = !!db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name='vectors_vec'`).get();
@@ -2124,7 +2172,11 @@ async function querySearch(query: string, opts: OutputOptions, embedModel: strin
     }
   }
 
+  if (opts.verbose) logMetric("Query Expansion", expansionTimer.elapsed, 0, false);
+
   process.stderr.write(`${c.dim}Searching ${ftsQueries.length} lexical + ${vectorQueries.length} vector queries...${c.reset}\n`);
+
+  const retrievalTimer = new TimeTracker();
 
   // Collect ranked result lists for RRF fusion
   const rankedLists: RankedResult[][] = [];
@@ -2165,6 +2217,9 @@ async function querySearch(query: string, opts: OutputOptions, embedModel: strin
   }
 
   await Promise.all(searchPromises);
+  if (opts.verbose) logMetric("Parallel Retrieval", retrievalTimer.elapsed, 0, false);
+
+  const fusionTimer = new TimeTracker();
 
   // Apply Reciprocal Rank Fusion to combine all ranked lists
   // Give 2x weight to original query results (first 2 lists: FTS + vector)
@@ -2174,11 +2229,15 @@ async function querySearch(query: string, opts: OutputOptions, embedModel: strin
   const RERANK_DOC_LIMIT = 40;
   const candidates = fused.slice(0, RERANK_DOC_LIMIT);
 
+  if (opts.verbose) logMetric("RRF Fusion", fusionTimer.elapsed, 0, false);
+
   if (candidates.length === 0) {
     console.log("No results found.");
     closeDb();
     return;
   }
+
+  const rerankTimer = new TimeTracker();
 
   // Rerank multiple chunks per document, then aggregate scores
   // This improves ranking for long documents where keyword-matched chunk isn't always best
@@ -2221,6 +2280,8 @@ async function querySearch(query: string, opts: OutputOptions, embedModel: strin
     const chunkInfo = docChunkMap.get(r.file);
     aggregatedScores.set(r.file, { score: r.score, bestChunkIdx: chunkInfo?.bestIdx ?? 0 });
   }
+
+  if (opts.verbose) logMetric("Reranking", rerankTimer.elapsed, 0, true);
 
   // Blend RRF position score with aggregated reranker score using position-aware weights
   // Top retrieval results get more protection from reranker disagreement
@@ -2285,6 +2346,7 @@ function parseCLI() {
         type: "boolean",
       },
       help: { type: "boolean", short: "h" },
+      verbose: { type: "boolean", short: "v" },
       // Search options
       n: { type: "string" },
       "min-score": { type: "string" },
@@ -2340,6 +2402,7 @@ function parseCLI() {
     all: isAll,
     collection: values.collection as string | undefined,
     lineNumbers: !!values["line-numbers"],
+    verbose: !!values.verbose,
   };
 
   return {
@@ -2374,6 +2437,7 @@ function showHelp(): void {
   console.log("");
   console.log("Global options:");
   console.log("  --index <name>             - Use custom index name (default: index)");
+  console.log("  -v, --verbose              - Enable verbose logging and timings");
   console.log("");
   console.log("Search options:");
   console.log("  -n <num>                   - Number of results (default: 5, or 20 for --files)");
