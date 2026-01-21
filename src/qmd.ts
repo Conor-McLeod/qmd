@@ -1976,7 +1976,7 @@ async function vectorSearch(query: string, opts: OutputOptions, model: string = 
   checkIndexHealth(db);
 
   // Expand query using structured output (no lexical for vector-only search)
-  const queryables = await expandQueryStructured(query, false, opts.context);
+  const queryables = await expandQueryStructured(query, false, opts.context, false);
 
   // Build list of queries for vector search: original, vec, and hyde
   const vectorQueries: string[] = [query];
@@ -2024,11 +2024,11 @@ async function vectorSearch(query: string, opts: OutputOptions, model: string = 
 }
 
 // Expand query using structured output with GBNF grammar
-async function expandQueryStructured(query: string, includeLexical: boolean = true, context?: string): Promise<Queryable[]> {
+async function expandQueryStructured(query: string, includeLexical: boolean = true, context?: string, includeHyde: boolean = true): Promise<Queryable[]> {
   process.stderr.write(`${c.dim}Expanding query...${c.reset}\n`);
 
   const llm = getDefaultLlamaCpp();
-  const queryables = await llm.expandQuery(query, { includeLexical, context });
+  const queryables = await llm.expandQuery(query, { includeLexical, includeHyde, context });
 
   // Log the expansion as a tree
   const lines: string[] = [];

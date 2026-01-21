@@ -182,7 +182,7 @@ export interface LLM {
    * Expand a search query into multiple variations for different backends.
    * Returns a list of Queryable objects.
    */
-  expandQuery(query: string, options?: { context?: string, includeLexical?: boolean }): Promise<Queryable[]>;
+  expandQuery(query: string, options?: { context?: string, includeLexical?: boolean, includeHyde?: boolean }): Promise<Queryable[]>;
 
   /**
    * Rerank documents by relevance to a query
@@ -619,23 +619,24 @@ export class LlamaCpp implements LLM {
   // High-level abstractions
   // ==========================================================================
 
-  async expandQuery(query: string, options: { context?: string, includeLexical?: boolean } = {}): Promise<Queryable[]> {
+  async expandQuery(query: string, options: { context?: string, includeLexical?: boolean, includeHyde?: boolean } = {}): Promise<Queryable[]> {
     const llama = await this.ensureLlama();
     await this.ensureGenerateModel();
 
     const includeLexical = options.includeLexical ?? true;
+    const includeHyde = options.includeHyde ?? true;
     const context = options.context;
 
     const grammar = await llama.createGrammar({
       grammar: `
         root ::= line+
         line ::= type ": " content "\\n"
-        type ::= "lex" | "vec" | "hyde"
+        type ::= "lex" | "vec"${includeHyde ? ' | "hyde"' : ''}
         content ::= [^\\n]+
       `
     });
 
-    const prompt = `You are a search query optimization expert. Your task is to improve retrieval by rewriting queries and generating hypothetical documents.
+    const prompt = `You are a search query optimization expert. Your task is to improve retrieval by rewriting queries${includeHyde ? " and generating hypothetical documents" : ""}.
 
 Original Query: ${query}
 
@@ -643,37 +644,33 @@ ${context ? `Additional Context, ONLY USE IF RELEVANT:\n\n<context>${context}</c
 
 ## Step 1: Query Analysis
 Identify entities, search intent, and missing context.
-
+${includeHyde ? `
 ## Step 2: Generate Hypothetical Document
 Write a focused sentence passage that would answer the query. Include specific terminology and domain vocabulary.
+` : ""}
+## Step ${includeHyde ? "3" : "2"}: Query Rewrites
+Generate 2-3 alternative search queries that resolve ambiguities. ${includeHyde ? "Use terminology from the hypothetical document." : "Use specific terminology and domain vocabulary."}
 
-## Step 3: Query Rewrites
-Generate 2-3 alternative search queries that resolve ambiguities. Use terminology from the hypothetical document.
-
-## Step 4: Final Retrieval Text
-Output exactly 1-3 'lex' lines, 1-3 'vec' lines, and MAX ONE 'hyde' line.
+## Step ${includeHyde ? "4" : "3"}: Final Retrieval Text
+Output exactly ${includeLexical ? "1-3 'lex' lines, " : ""}1-3 'vec' lines${includeHyde ? ", and MAX ONE 'hyde' line" : ""}.
 
 <format>
-lex: {single search term}
-vec: {single vector query}
-hyde: {complete hypothetical document passage from Step 2 on a SINGLE LINE}
+${includeLexical ? "lex: {single search term}\n" : ""}vec: {single vector query}
+${includeHyde ? "hyde: {complete hypothetical document passage from previous step on a SINGLE LINE}" : ""}
 </format>
 
 <example>
 Example (FOR FORMAT ONLY - DO NOT COPY THIS CONTENT):
-lex: example keyword 1
-lex: example keyword 2
-vec: example semantic query
-hyde: This is an example of a hypothetical document passage that would answer the example query. It contains multiple sentences and relevant vocabulary.
+${includeLexical ? "lex: example keyword 1\nlex: example keyword 2\n" : ""}vec: example semantic query
+${includeHyde ? "hyde: This is an example of a hypothetical document passage that would answer the example query. It contains multiple sentences and relevant vocabulary." : ""}
 </example>
 
 <rules>
 - DO NOT repeat the same line.
-- Each 'lex:' line MUST be a different keyword variation based on the ORIGINAL QUERY.
+${includeLexical ? "- Each 'lex:' line MUST be a different keyword variation based on the ORIGINAL QUERY." : ""}
 - Each 'vec:' line MUST be a different semantic variation based on the ORIGINAL QUERY.
-- The 'hyde:' line MUST be the full sentence passage from Step 2, but all on one line.
+${includeHyde ? "- The 'hyde:' line MUST be the full sentence passage from Step 2, but all on one line." : ""}
 - DO NOT use the example content above.
-${!includeLexical ? "- Do NOT output any 'lex:' lines" : ""}
 </rules>
 
 Final Output:`;
@@ -700,11 +697,12 @@ Final Output:`;
         return { type: type as QueryType, text };
       }).filter((q): q is Queryable => q !== null);
 
-      // Filter out lex entries if not requested
-      if (!includeLexical) {
-        return queryables.filter(q => q.type !== 'lex');
-      }
-      return queryables;
+      // Filter results based on options
+      return queryables.filter(q => {
+        if (!includeLexical && q.type === 'lex') return false;
+        if (!includeHyde && q.type === 'hyde') return false;
+        return true;
+      });
     } catch (error) {
       console.error("Structured query expansion failed:", error);
       // Fallback to original query
